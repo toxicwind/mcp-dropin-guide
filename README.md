@@ -26,8 +26,9 @@ This guide governs the creation of MCP (Model Context Protocol) drop-in servers 
 | Transport | stdio JSON-RPC with Content-Length framing | MCP spec 2024-11-05 |
 | Framing | `Content-Length: N\r\n\r\n` + JSON body | MCP spec |
 | Tool naming | `mcp__<server>_<tool>` (sanitized) | MCP tool bridge |
-| Registration | `.mcp.json` + doorbell upstream | Estate MCP convention |
+| Registration | gatehouse `mcp_config.json` + doorbell | Estate MCP convention |
 | Server lifecycle | enabled/quarantined/healthy | doorbell health checks |
+| Gateway layer | None - gatehouse IS the gateway | Estate MCP convention |
 
 Out of scope: HTTP/SSE transports, OAuth auth flows, resource/prompts subscriptions.
 
@@ -71,11 +72,11 @@ process.stdout.write(JSON.stringify(res) + "\n");
 
 *Why.* Prevents accidental destructive operations through agent tool calls. Observed: tmux-mcp gates `tmux_send` behind `confirm:true`. (Provenance: tmux-mcp/server.ts, estate-original.)
 
-### R-3xx: Registration & doorbell
+### R-3xx: Registration & gatehouse
 
-**R-301.** Every MCP server must be registered in `/home/toxic/config/.mcp.json` with `command`, `args`, `enabled: true`, and `timeout`. The path must point to an existing file.
+**R-301.** Every MCP server must be registered in gatehouse `mcp_config.json` (`/home/toxic/estate/ranch/barn/gatehouse/mcp_config.json`) with `command`, `args`, `enabled: true`, and `timeout`. The path must point to an existing file.
 
-*Why.* The agent-mcp-gateway reads `.mcp.json` to discover servers. Missing or wrong paths cause "failed to connect" errors and 8760+ retry loops. Observed: agent-mcp-gateway failed because `.mcp.json` didn't exist. (Provenance: estate-original, incident 2026-10-16.)
+*Why.* Gatehouse reads `mcp_config.json` to discover servers. Missing or wrong paths cause "failed to connect" errors and retry loops. All MCP servers must be registered directly in gatehouse - there is no separate agent-mcp-gateway layer. (Provenance: estate-original, incident 2026-10-16.)
 
 **R-302.** Server names must match `[a-zA-Z0-9_.:-]+` and be unique across all config sources. Duplicate names shadow, not merge.
 
@@ -84,6 +85,10 @@ process.stdout.write(JSON.stringify(res) + "\n");
 **R-303.** A server that fails its MCP initialize handshake is marked unhealthy and retried. Check doorbell health before declaring a server "working": `doorbell-upstream_servers list | grep <name>`.
 
 *Why.* Syntax-valid configs can still fail at connect time (wrong path, missing module, framing mismatch). Validation is structural, not reachability. (Provenance: MCP config validation docs.)
+
+**R-304.** agent-mcp-gateway is NOT a separate upstream server. Its functionality (policy engine, proxy, access control, audit, metrics, config watching) is built into gatehouse natively. Register upstream MCP servers directly in gatehouse `mcp_config.json`, not through agent-mcp-gateway.
+
+*Why.* agent-mcp-gateway as a standalone upstream server creates a redundant layer: doorbell -> gatehouse -> agent-mcp-gateway -> other MCP servers. The correct topology is doorbell -> gatehouse -> MCP servers. (Provenance: estate-original, incident 2026-10-16.)
 
 ### R-4xx: Code Quality
 
