@@ -2,7 +2,7 @@
 
 # mcp-dropin-guide
 
-**A style guide for writing MCP drop-in servers: stdio JSON-RPC, Content-Length framing, tool schemas, and doorbell registration**
+**A style guide for writing MCP drop-in servers: stdio JSON-RPC, Content-Length framing, tool schemas, and doorbell registration.**
 
 *Synthesised for the assisted-by-AI era. Rules carry flat R-NNN ids so they can be cited in code review, commit messages, and PR replies. Renumbering is forbidden.*
 
@@ -19,28 +19,93 @@
 
 ## Scope
 
-What this guide governs: `<fill in - file types, tools, and workflows covered>`.
-What it deliberately does not: `<fill in>`.
+This guide governs the creation of MCP (Model Context Protocol) drop-in servers - standalone stdio processes that expose tools to coding agents via the MCP protocol. It covers:
+
+| Area | Convention | Source of truth |
+|---|---|---|
+| Transport | stdio JSON-RPC with Content-Length framing | MCP spec 2024-11-05 |
+| Framing | `Content-Length: N\r\n\r\n` + JSON body | MCP spec |
+| Tool naming | `mcp__<server>_<tool>` (sanitized) | MCP tool bridge |
+| Registration | `.mcp.json` + doorbell upstream | Estate MCP convention |
+| Server lifecycle | enabled/quarantined/healthy | doorbell health checks |
+
+Out of scope: HTTP/SSE transports, OAuth auth flows, resource/prompts subscriptions.
 
 ## Rules
 
-Rules are flat-numbered by area. Areas: `<R-1xx ...>`. Each rule carries:
-a statement, a **Why** naming the failure mode it prevents, a **Correct/Avoid**
-pair where the domain allows executable examples, and **Provenance** (the
-upstream it derives from, or `estate-original`).
+### R-1xx: Transport & Framing
 
-<!-- Add rule sections here. Use the repo's own /spec -> /task -> /verifySpec workflow. -->
+**R-101.** Every MCP server must speak stdio JSON-RPC 2.0 with Content-Length framing: `Content-Length: <bytes>\r\n\r\n<json>`. Newline-delimited JSON alone is NOT sufficient - mcpproxy-go's stdio path ignores Content-Length-only peers.
+
+*Why.* The doorbell proxy's stdio transport expects Content-Length framing. Servers that emit only newline-delimited JSON will connect but discover zero tools. Observed: fleet-bus-mcp initially failed because it omitted Content-Length headers. (Provenance: estate-original, incident 2026-10-16.)
+
+Correct:
+```typescript
+process.stdout.write(`Content-Length: ${Buffer.byteLength(s, "utf8")}\r\n\r\n${s}`);
+```
+
+Avoid:
+```typescript
+process.stdout.write(JSON.stringify(res) + "\n");
+```
+
+**R-102.** Accept both Content-Length and newline-delimited JSON on input (dual framing). Gatehouse (mcpproxy-go) speaks newline-delimited JSON; direct stdio clients may use Content-Length.
+
+*Why.* Dual framing maximizes compatibility across doorbell, gatehouse, and direct clients. Observed: grasp-hub-mcp implements dual framing and works with both. (Provenance: grasp-hub/mcp/server.ts, estate-original.)
+
+**R-103.** Every `initialize` response must declare `protocolVersion: "2024-11-05"` and `capabilities: { tools: {} }`. Server info must include `name` and `version`.
+
+*Why.* Door bell's MCP initialize handshake validates the protocol version. Servers that omit it fail the handshake and are marked unhealthy with retry loops. (Provenance: MCP spec 2024-11-05; doorbell health checks.)
+
+### R-2xx: Tool Definitions
+
+**R-201.** Every tool must have a non-empty `name`, `description`, and `inputSchema` with `type: "object"`. Tool names are sanitized to lowercase with non-`[a-z0-9_]` chars replaced by `_`.
+
+*Why.* The MCP tool bridge generates `mcp__<server>_<tool>` names. Unsantized names cause collisions or invalid identifiers. (Provenance: MCP tool bridge spec.)
+
+**R-202.** Every tool's `inputSchema` properties must have descriptions. Required fields must be listed in `required`.
+
+*Why.* Agent-facing tools need self-documenting schemas so agents can invoke them without reading source code. (Provenance: estate-original.)
+
+**R-203.** Mutating tools (write, delete, send, execute) must require an explicit `confirm: true` argument. Read-only tools must not require confirmation.
+
+*Why.* Prevents accidental destructive operations through agent tool calls. Observed: tmux-mcp gates `tmux_send` behind `confirm:true`. (Provenance: tmux-mcp/server.ts, estate-original.)
+
+### R-3xx: Registration & doorbell
+
+**R-301.** Every MCP server must be registered in `/home/toxic/config/.mcp.json` with `command`, `args`, `enabled: true`, and `timeout`. The path must point to an existing file.
+
+*Why.* The agent-mcp-gateway reads `.mcp.json` to discover servers. Missing or wrong paths cause "failed to connect" errors and 8760+ retry loops. Observed: agent-mcp-gateway failed because `.mcp.json` didn't exist. (Provenance: estate-original, incident 2026-10-16.)
+
+**R-302.** Server names must match `[a-zA-Z0-9_.:-]+` and be unique across all config sources. Duplicate names shadow, not merge.
+
+*Why.* The capability loader dedupes by server name (first win = highest priority). Duplicate names cause silent shadowing. (Provenance: MCP config-writer.ts validation.)
+
+**R-303.** A server that fails its MCP initialize handshake is marked unhealthy and retried. Check doorbell health before declaring a server "working": `doorbell-upstream_servers list | grep <name>`.
+
+*Why.* Syntax-valid configs can still fail at connect time (wrong path, missing module, framing mismatch). Validation is structural, not reachability. (Provenance: MCP config validation docs.)
+
+### R-4xx: Code Quality
+
+**R-401.** All tracked text files are LF-only and ASCII-only.
+
+*Why.* The main estate host is Arch Linux; CRLF from Windows authoring breaks shebangs. (Provenance: estate-original.)
+
+**R-402.** Every MCP server must have a machine gate: a `bin/validate.js` that parses the server source, checks framing, and verifies tool schemas. Exit 0 = done.
+
+*Why.* Broken MCP servers fail silently at load time. The gate is the proof command. (Provenance: estate-original; grasp-hub validator pattern.)
 
 ## Gates
 
 Every change must pass all gates before merge. Run from repo root:
 
 ```bash
-node bin/validate.js
+node bin/validate.js        # convention gate: frontmatter, ASCII/LF, SDD trio
+bash bin/r503-forge.sh .    # R-503 autonomous scan (pattern-forge audit / ast-grep)
 ```
 
 `bin/validate.js` is the canonical proof command of the TASK phase
-(`.github/prompts/task.prompt.md`). A change is not done until the gate exits 0.
+(`.github/prompts/task.prompt.md`). A change is not done until both gates exit 0.
 
 ## SDD workflow
 
